@@ -52,12 +52,13 @@ osacompile -o ~/Applications/"Claude Switch.app" ~/claude-switch/ClaudeSwitch.ap
 | Command | What it does |
 |---|---|
 | `claude-switch` | Lists each account's plans with the last usage Claude recorded; Enter picks the one with the most room left |
+| `claude-switch work-team` | Switches to an account on a plan, by its name in the list |
 | `claude-switch work` | Switches straight to an account (label, email, or account id prefix), on its last plan |
-| `claude-switch work team` | Switches to an account on a given plan (label or organization id prefix) |
+| `claude-switch work team` | The same as `work-team` (plan name or organization id prefix) |
 | `claude-switch sync` | Stays on the current account; refreshes its sidebar and reopens Claude |
 | `claude-switch add` | Signs in one more account (the others stay signed in) |
 | `claude-switch list` | Shows accounts, their plans, saved sign-ins, and usage |
-| `claude-switch label 1a2b personal` | Names an account or a plan |
+| `claude-switch label 1a2b team` | Names an account or a plan (id prefix, or a name from the list) |
 | `--dry-run` | Shows the plan and changes nothing |
 
 The first time, macOS asks whether Terminal (or Claude Switch) may control Claude. That is how it
@@ -72,7 +73,14 @@ A plan here is an organization the account works in (a personal plan, a seat in 
 and so on); each has its own usage limits. An account can have several, and several accounts
 can share one organization while each keeps its own limit there.
 
-- The list shows every organization an account used for at least 5 hours in Claude's kept logs.
+- The list shows every organization an account used for at least 5 hours in Claude's kept logs,
+  one line per account and plan, named `account-plan` (for example `work-personal`, `work-team`):
+  - account: your label, else the part of the email before the @, else the account id prefix.
+    Emails come from the sign-ins Claude saved here and from the Claude Code CLI's own records
+    (`~/.claude.json` and its backups).
+  - plan: your label; else `personal` for the account's own organization (the one the CLI saw as
+    "<email>'s Organization", or the only plan of that account no other account here uses);
+    else the organization name the CLI saw; else the organization id prefix.
 - Claude stores usage readings per organization only, so each reading is credited to the
   account that was signed in when Claude took it (from the sign-in events in its log).
   Readings that never went above 0% are marked, and are not picked by default.

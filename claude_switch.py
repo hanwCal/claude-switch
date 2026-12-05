@@ -6,15 +6,18 @@ saved sign-in and plan in place, brings the newest copy of every Code session fr
 local account into that plan's sidebar, and reopens Claude.
 
   claude-switch               pick an account and plan (Enter takes the one with the most usage left)
+  claude-switch work-team     switch to an account on a plan, by its name in the list
   claude-switch work          switch to an account (label, email or id prefix), on its last plan
-  claude-switch work team     switch to an account on a given plan (label or org id prefix)
+  claude-switch work team     the same as work-team (plan: its name, or org id prefix)
   claude-switch sync          stay where you are; refresh the sidebar and reopen
   claude-switch add           sign in one more account once (the others stay signed in)
   claude-switch list          accounts, their plans, saved sign-ins, last usage the app saw
-  claude-switch label 1a2b personal     name an account or a plan
+  claude-switch label 1a2b team         name an account or a plan (id prefix or a list name)
 Options: --dry-run shows the plan and changes nothing; --gui reports with notifications.
 
-A plan is an organization the account works in; each has its own usage limits. An account
+A plan is an organization the account works in; each has its own usage limits. The list names
+each pair account-plan: the account's label or email name, and the plan's label, "personal"
+for the account's own organization, or the organization name the Claude Code CLI saw. An account
 with no saved sign-in gets Claude's sign-in page once; the run finishes by itself after you
 sign in. Do not use the app's own "Sign out" to change accounts: it ends that sign-in on
 Anthropic's side, and that account then needs one more sign-in here.
@@ -33,6 +36,7 @@ MAINLOG = f"{LOGS}/main.log"
 PROJECTS = f"{HOME}/.claude/projects"
 STATE = os.environ.get("CLAUDE_SWITCH_STATE_DIR", f"{HOME}/Library/Application Support/claude-switch")
 REGISTRY = f"{STATE}/accounts.json"
+CLI_CONFIGS = [f"{HOME}/.claude.json", f"{HOME}/.claude.json.backup", f"{HOME}/.claude/backups/.claude.json.backup*"]
 RUNLOG = f"{HOME}/Library/Logs/claude-switch.log"
 BUNDLE = "com.anthropic.claudefordesktop"
 APP_BIN = "/Applications/Claude.app/Contents/MacOS/Claude"
@@ -289,13 +293,94 @@ def save_registry(reg):
     dump(REGISTRY, reg)
 
 
+_CLI = {}
+
+
+def cli_logins():
+    """What the Claude Code CLI recorded at each of its sign-ins on this Mac (~/.claude.json and
+    its backups): account id -> email, org id -> org name, type and the account that signed in."""
+    if not _CLI:
+        files = [f for pat in CLI_CONFIGS for f in glob.glob(pat)]
+        accts, orgs = {}, {}
+        for f in sorted(files, key=lambda f: -os.path.getmtime(f)):  # newest record wins
+            o = (load(f, {}) or {}).get("oauthAccount") or {}
+            a, org = o.get("accountUuid"), o.get("organizationUuid")
+            if a and o.get("emailAddress"):
+                accts.setdefault(a, o["emailAddress"].lower())
+            if org:
+                orgs.setdefault(org, {"name": o.get("organizationName") or "", "acct": a})
+        _CLI.update(accts=accts, orgs=orgs)
+    return _CLI
+
+
+def email_of(reg, acct):
+    return reg["accounts"].get(acct, {}).get("email") or cli_logins()["accts"].get(acct) or ""
+
+
 def name_of(reg, acct):
-    i = reg["accounts"].get(acct, {})
-    return i.get("label") or (i.get("email") or "").split("@")[0] or acct[:8]
+    return reg["accounts"].get(acct, {}).get("label") or email_of(reg, acct).split("@")[0] or acct[:8]
 
 
-def plan_label(reg, org):
-    return (reg["orgs"].get(org, {}).get("label") or org[:8]) if org else "?"
+def slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:24]
+
+
+def account_plans(reg):
+    """Each account worth listing, with its plans (most used first; the current one included)."""
+    cur = current_account()
+    cur_org = org_now(cur)
+    plans = {}
+    for a, i in reg["accounts"].items():
+        saved = os.path.exists(signin_path(a))
+        if a != cur and not saved and not i.get("email") and not newest_folder(a):
+            continue  # an account the app saw once and never used for Code
+        ps = plans_of(reg, a)
+        if a == cur and cur_org and cur_org not in ps:
+            ps.insert(0, cur_org)
+        plans[a] = ps
+    return plans
+
+
+def own_org(reg, acct, ps, members):
+    """The account's personal plan: the org the CLI saw as "<email>'s Organization", else its
+    only plan no other account on this Mac uses."""
+    email = email_of(reg, acct)
+    for o in ps:
+        info = cli_logins()["orgs"].get(o)
+        if info and email and info["name"].lower() == f"{email}'s organization":
+            return o
+    solo = [o for o in ps if members[o] == 1 and o not in cli_logins()["orgs"]]
+    return solo[0] if len(solo) == 1 else None
+
+
+def plan_names(reg, plans):
+    """(account, org) -> plan name: your label, else "personal", else the org name the CLI saw,
+    else the org id prefix."""
+    members = collections.Counter(o for ps in plans.values() for o in ps)
+    names = {}
+    for a, ps in plans.items():
+        own = own_org(reg, a, ps, members)
+        for o in ps:
+            n = reg["orgs"].get(o, {}).get("label") or ("personal" if o == own else "") \
+                or slug(cli_logins()["orgs"].get(o, {}).get("name", "")) or o[:8]
+            names[(a, o)] = n if n not in [names.get((a, x)) for x in ps] else f"{n}-{o[:4]}"
+    return names, members
+
+
+def plan_label(reg, org, acct=None):
+    if not org:
+        return "?"
+    if acct:
+        hit = plan_names(reg, account_plans(reg))[0].get((acct, org))
+        if hit:
+            return hit
+    return reg["orgs"].get(org, {}).get("label") or slug(cli_logins()["orgs"].get(org, {}).get("name", "")) \
+        or org[:8]
+
+
+def pair(reg, acct, org):
+    """The name the list shows for an account on a plan, such as work-personal."""
+    return f"{name_of(reg, acct)}-{plan_label(reg, org, acct)}"
 
 
 def plan_cookie(reg, org):
@@ -305,8 +390,8 @@ def plan_cookie(reg, org):
 def account_matches(reg, q):
     q = q.lower()
     return [a for a, i in reg["accounts"].items()
-            if q in ((i.get("label") or "").lower(), (i.get("email") or "").lower(),
-                     (i.get("email") or "").split("@")[0].lower()) or a.startswith(q)]
+            if q in ((i.get("label") or "").lower(), email_of(reg, a), email_of(reg, a).split("@")[0])
+            or a.startswith(q)]
 
 
 def resolve(reg, q):
@@ -322,19 +407,29 @@ def known_orgs(reg):
     return set(reg["orgs"]) | {o for _, o in log_facts()["hours"]} | folders | seen
 
 
-def plan_matches(reg, q, among):
+def plan_matches(reg, q, among, acct=None):
     q = q.lower()
-    return [o for o in among if (reg["orgs"].get(o, {}).get("label") or "").lower() == q or o.startswith(q)]
+    return [o for o in among if q in ((reg["orgs"].get(o, {}).get("label") or "").lower(),
+                                      plan_label(reg, o, acct).lower()) or o.startswith(q)]
 
 
 def resolve_plan(reg, acct, q):
     if UUID.match(q):
         return q
-    hits = plan_matches(reg, q, plans_of(reg, acct)) or plan_matches(reg, q, known_orgs(reg))
+    hits = plan_matches(reg, q, account_plans(reg).get(acct) or plans_of(reg, acct), acct) \
+        or plan_matches(reg, q, known_orgs(reg))
     if len(hits) != 1:
-        fail(f"plan {q!r} matches {[plan_label(reg, o) for o in hits] or 'nothing'} for {name_of(reg, acct)}; "
-             "see claude-switch list")
+        fail(f"plan {q!r} matches {[plan_label(reg, o, acct) for o in hits] or 'nothing'} for "
+             f"{name_of(reg, acct)}; see claude-switch list")
     return hits[0]
+
+
+def resolve_pair(reg, q):
+    """A name from the list, such as work-personal: (account, org), or None."""
+    plans = account_plans(reg)
+    names = plan_names(reg, plans)[0]
+    hits = [(a, o) for (a, o), n in names.items() if f"{name_of(reg, a)}-{n}".lower() == q.lower()]
+    return hits[0] if len(hits) == 1 else None
 
 
 def find_email(acct):
@@ -417,7 +512,7 @@ def save_current(reg, acct, org=None):
     if org and cookie and not clash:  # a clash means the cookie did not follow an in-app plan change
         reg["orgs"].setdefault(org, {}).update(cookie=cookie, seen_at=now_ms())
     save_registry(reg)
-    say(f"Saved the sign-in for {name_of(reg, acct)} (plan {plan_label(reg, org)}).")
+    say(f"Saved the sign-in for {pair(reg, acct, org) if org else name_of(reg, acct)}.")
     return True
 
 
@@ -482,16 +577,8 @@ def plan_rows(reg):
     cur = current_account()
     cur_org = org_now(cur)
     use = usage_by_pair()
-    plans = {}
-    for a, i in reg["accounts"].items():
-        saved = os.path.exists(signin_path(a))
-        if a != cur and not saved and not i.get("email") and not newest_folder(a):
-            continue  # an account the app saw once and never used for Code
-        ps = plans_of(reg, a)
-        if a == cur and cur_org and cur_org not in ps:
-            ps.insert(0, cur_org)
-        plans[a] = ps
-    members = collections.Counter(o for ps in plans.values() for o in ps)
+    plans = account_plans(reg)
+    names, members = plan_names(reg, plans)
     out = []
     for a, ps in plans.items():
         saved = os.path.exists(signin_path(a))
@@ -502,11 +589,12 @@ def plan_rows(reg):
             state = ("on it now" if here else "ready" if (saved or a == cur) and known
                      else "pick plan once" if saved or a == cur else "needs one sign-in")
             smp = use.get((a, o), [])
-            out.append({"acct": a, "org": o, "name": name_of(reg, a), "plan": plan_label(reg, o),
-                        "shared": members[o] > 1, "email": reg["accounts"][a].get("email") or "",
+            out.append({"acct": a, "org": o, "name": name_of(reg, a), "plan": names[(a, o)],
+                        "pair": f"{name_of(reg, a)}-{names[(a, o)]}",
+                        "shared": members[o] > 1, "email": email_of(reg, a),
                         "state": state, "here": here, "usage": usage_text(smp), "pressure": pressure(smp)})
     rank = {"on it now": 0, "ready": 1, "pick plan once": 2, "needs one sign-in": 3}
-    out.sort(key=lambda r: (rank[r["state"]], r["pressure"], r["name"]))
+    out.sort(key=lambda r: (rank[r["state"]], r["pressure"], r["pair"]))
     return out
 
 
@@ -517,8 +605,7 @@ def default_target(rows):
 
 
 def row_text(r):
-    plan = r["plan"] + (" shared" if r["shared"] else "")
-    return f"{r['name']} · {plan}"
+    return r["pair"]
 
 
 # ---------- sessions ----------
@@ -637,8 +724,8 @@ def sync_into(reg, acct, org):
         return
     apply_sync(acct, plan)
     added = sum(p[0] == "add" for p in plan)
-    say(f"Sidebar of {name_of(reg, acct)}: {added} sessions added, {len(plan) - added} updated "
-        f"(plan {plan_label(reg, org)}; {per_folder(folders, plan)}).")
+    say(f"Sidebar of {pair(reg, acct, org)}: {added} sessions added, {len(plan) - added} updated "
+        f"({per_folder(folders, plan)}).")
     n = apply_presets(acct)
     if n:
         say(f"Added {n} project preset(s).")
@@ -705,7 +792,7 @@ def open_on(reg, acct, org):
     """Claude is quit and acct has a saved sign-in: put it and the plan in place, sync, reopen, check."""
     put_cookies(compose(reg, acct, org), replace_all=True)
     sync_into(reg, acct, org)
-    who = f"{name_of(reg, acct)} · {plan_label(reg, org)}"
+    who = pair(reg, acct, org)
     offset = log_size()
     open_app()
     if NO_APP:
@@ -718,12 +805,12 @@ def open_on(reg, acct, org):
     landed = landed_on(offset, acct)
     if landed in (None, org):
         return notify(f"Claude is on {who} with all sessions in the sidebar.")
-    notify(f"Claude opened {name_of(reg, acct)} on plan {plan_label(reg, landed)}. Pick {plan_label(reg, org)} "
+    notify(f"Claude opened {pair(reg, acct, landed)}. Pick the {plan_label(reg, org, acct)} plan "
            "in Claude's account menu; the sessions are there and the next switch remembers it.")
 
 
 def finish_after_sign_in(reg, offset, hint, org=None, want=None):
-    on = f" (plan {plan_label(reg, org)})" if org else ""
+    on = f" (plan {plan_label(reg, org, want)})" if org else ""
     notify(f"Sign in to {hint}{on} in the Claude window. Claude restarts with all sessions once you are in.")
     acct = wait_for_sign_in(offset, current_account())
     if not acct:
@@ -742,7 +829,7 @@ def switch(reg, acct, org, dry):
         fail("Claude has no account on record. Open Claude, sign in, then run this again.")
     cur_org = org_now(cur)
     saved = os.path.exists(signin_path(acct))
-    who = f"{name_of(reg, acct)} · {plan_label(reg, org)}"
+    who = pair(reg, acct, org)
     if dry:
         last = (load(signin_path(acct), {}) or {}).get("org")
         if not saved and acct != cur:
@@ -752,7 +839,7 @@ def switch(reg, acct, org, dry):
             how = "opens straight on this plan"
         else:
             how = "this plan is new to claude-switch: pick it once in Claude's account menu after the switch"
-        say(f"Now on {name_of(reg, cur)} · {plan_label(reg, cur_org)}; "
+        say(f"Now on {pair(reg, cur, cur_org)}; "
             f"{'stay there' if (acct, org) == (cur, cur_org) else 'switch to ' + who} ({how}).")
         folders, plan = sync_plan(acct, org)
         say(f"Sidebar of {name_of(reg, acct)}, add/update per folder: {per_folder(folders, plan) or 'none yet'}; "
@@ -794,9 +881,10 @@ def add(reg, dry):
 
 
 def show_list(reg):
-    for r in plan_rows(reg):
-        say(f"{'*' if r['here'] else ' '} {r['name']:<9} {r['plan']:<9} {'shared' if r['shared'] else '':<6}  "
-            f"{r['state']:<17} {r['usage']}")
+    rows = plan_rows(reg)
+    w = max([len(r["pair"]) for r in rows] + [4])
+    for r in rows:
+        say(f"{'*' if r['here'] else ' '} {r['pair']:<{w}}  {r['state']:<18} {r['usage']}")
 
 
 def menu(reg):
@@ -835,6 +923,10 @@ def pick(reg):
 
 
 def label(reg, what, name):
+    hit = resolve_pair(reg, what)
+    if hit:  # a name from the list names its plan
+        reg["orgs"].setdefault(hit[1], {})["label"] = name
+        return save_registry(reg)
     accts = account_matches(reg, what)
     if len(accts) == 1:
         reg["accounts"][accts[0]]["label"] = name
@@ -880,6 +972,9 @@ def main():
         if not acct:
             fail("Claude has no account on record. Open Claude and sign in first.")
         return switch(reg, acct, org_now(acct), a.dry_run)
+    hit = resolve_pair(reg, cmd) if ":" not in cmd and len(what) == 1 else None
+    if hit:
+        return switch(reg, hit[0], hit[1], a.dry_run)
     acct_q, plan_q = (cmd.split(":", 1) + [None])[:2] if ":" in cmd else (cmd, what[1] if len(what) > 1 else None)
     acct = acct_q if UUID.match(acct_q) else resolve(reg, acct_q)
     org = resolve_plan(reg, acct, plan_q) if plan_q else default_plan(reg, acct)
