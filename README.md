@@ -1,7 +1,7 @@
 # claude-switch
 
-Switch the Claude desktop app on macOS between the Claude accounts you use, in one step, with
-every Claude Code session showing in the new account's sidebar.
+Switch the Claude desktop app on macOS between the Claude accounts and plans you use, in one
+step, with every Claude Code session showing in the new sidebar.
 
 Unofficial and not affiliated with Anthropic. It reads and writes the Claude app's own local
 files, and their layout can change with any app update.
@@ -19,7 +19,7 @@ needed a fresh sign-in.
 
 1. Quits Claude. If sessions are running, Claude asks first; Cancel stops the run and nothing changes.
 2. Saves the current account's claude.ai sign-in cookies.
-3. Puts the chosen account's saved cookies in place.
+3. Puts the chosen account's saved cookies in place, set to open on the chosen plan.
 4. Copies the newest copy of every Code session from every account on this Mac into the chosen
    account's sidebar folders, and merges session presets.
 5. Reopens Claude and watches its log to confirm it signed in.
@@ -51,12 +51,13 @@ osacompile -o ~/Applications/"Claude Switch.app" ~/claude-switch/ClaudeSwitch.ap
 
 | Command | What it does |
 |---|---|
-| `claude-switch` | Lists accounts with the last usage Claude recorded; Enter picks the one with the most room left |
-| `claude-switch work` | Switches straight to an account (label, email, or account id prefix) |
+| `claude-switch` | Lists each account's plans with the last usage Claude recorded; Enter picks the one with the most room left |
+| `claude-switch work` | Switches straight to an account (label, email, or account id prefix), on its last plan |
+| `claude-switch work team` | Switches to an account on a given plan (label or organization id prefix) |
 | `claude-switch sync` | Stays on the current account; refreshes its sidebar and reopens Claude |
 | `claude-switch add` | Signs in one more account (the others stay signed in) |
-| `claude-switch list` | Shows accounts, saved sign-ins, and usage |
-| `claude-switch label 1a2b personal` | Names an account |
+| `claude-switch list` | Shows accounts, their plans, saved sign-ins, and usage |
+| `claude-switch label 1a2b personal` | Names an account or a plan |
 | `--dry-run` | Shows the plan and changes nothing |
 
 The first time, macOS asks whether Terminal (or Claude Switch) may control Claude. That is how it
@@ -64,6 +65,23 @@ quits the app.
 
 Started from a Claude Code chat inside the desktop app, it detaches itself (quitting Claude ends
 that chat) and writes its progress to `~/Library/Logs/claude-switch.log`.
+
+## Plans
+
+A plan here is an organization the account works in (a personal plan, a seat in a team plan,
+and so on); each has its own usage limits. An account can have several, and several accounts
+can share one organization while each keeps its own limit there.
+
+- The list shows every organization an account used for at least 5 hours in Claude's kept logs.
+- Claude stores usage readings per organization only, so each reading is credited to the
+  account that was signed in when Claude took it (from the sign-in events in its log).
+  Readings that never went above 0% are marked, and are not picked by default.
+- The plan Claude opens on is set by the `lastActiveOrg` cookie. Each time claude-switch quits
+  Claude, it remembers that cookie for the plan Claude was on. The cookie only names the
+  organization, so it works for every account that belongs to it.
+- For a plan claude-switch has not seen yet, the switch opens on the account's last plan; pick
+  the plan once in Claude's account menu (its sidebar already has the sessions), and later
+  switches go straight there.
 
 ## How sessions are copied
 
@@ -81,7 +99,7 @@ that chat) and writes its progress to `~/Library/Logs/claude-switch.log`.
 
 `~/Library/Application Support/claude-switch/` (mode 700):
 
-- `accounts.json`: labels, emails, and main organization per account.
+- `accounts.json`: labels, emails, and last plan per account; plan labels and plan cookies.
 - `signins/<account>.json`: that account's claude.ai cookies exactly as the app stores them
   (values stay encrypted with the app's "Claude Safe Storage" Keychain key).
 - `backups/`: the last 10 runs, each with the target account's sidebar folder, the app's

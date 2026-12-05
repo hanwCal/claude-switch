@@ -24,7 +24,7 @@ on run
 	end repeat
 	set AppleScript's text item delimiters to ""
 	if defaultLabel is missing value then set defaultLabel to item 1 of labels
-	set choice to choose from list labels with title "Claude Switch" with prompt "Claude quits, switches, brings every session into the sidebar, and reopens." default items {defaultLabel} OK button name "Switch" cancel button name "Cancel"
+	set choice to choose from list labels with title "Claude Switch" with prompt "Claude quits, switches account and plan, brings every session into the sidebar, and reopens." default items {defaultLabel} OK button name "Switch" cancel button name "Cancel"
 	if choice is false then return
 	set picked to item 1 of choice
 	set k to "sync"

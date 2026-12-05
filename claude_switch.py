@@ -1,23 +1,25 @@
 #!/usr/bin/python3
-"""claude-switch: move the Claude desktop app to another account in one step.
+"""claude-switch: move the Claude desktop app to another account or plan in one step.
 
 Each run quits Claude, keeps the current account's sign-in, puts the chosen account's
-saved sign-in in place, brings the newest copy of every Code session from every local
-account into the chosen account's sidebar, and reopens Claude.
+saved sign-in and plan in place, brings the newest copy of every Code session from every
+local account into that plan's sidebar, and reopens Claude.
 
-  claude-switch               pick an account (Enter takes the one with the most usage left)
-  claude-switch work          switch straight to an account (label, email or id prefix)
-  claude-switch sync          stay on this account; refresh its sidebar and reopen
+  claude-switch               pick an account and plan (Enter takes the one with the most usage left)
+  claude-switch work          switch to an account (label, email or id prefix), on its last plan
+  claude-switch work team     switch to an account on a given plan (label or org id prefix)
+  claude-switch sync          stay where you are; refresh the sidebar and reopen
   claude-switch add           sign in one more account once (the others stay signed in)
-  claude-switch list          accounts, saved sign-ins, last usage the app saw
-  claude-switch label 1a2b personal
+  claude-switch list          accounts, their plans, saved sign-ins, last usage the app saw
+  claude-switch label 1a2b personal     name an account or a plan
 Options: --dry-run shows the plan and changes nothing; --gui reports with notifications.
 
-An account with no saved sign-in gets Claude's sign-in page once; the run finishes by
-itself after you sign in. Do not use the app's own "Sign out" to change accounts: it ends
-that sign-in on Anthropic's side, and that account then needs one more sign-in here.
+A plan is an organization the account works in; each has its own usage limits. An account
+with no saved sign-in gets Claude's sign-in page once; the run finishes by itself after you
+sign in. Do not use the app's own "Sign out" to change accounts: it ends that sign-in on
+Anthropic's side, and that account then needs one more sign-in here.
 """
-import argparse, base64, collections, ctypes, glob, json, os, re, shutil, sqlite3, subprocess, sys, time
+import argparse, base64, bisect, collections, ctypes, glob, json, os, re, shutil, sqlite3, subprocess, sys, time
 
 HOME = os.path.expanduser("~")
 APP = os.environ.get("CLAUDE_SWITCH_APP_DIR", f"{HOME}/Library/Application Support/Claude")
@@ -36,9 +38,12 @@ BUNDLE = "com.anthropic.claudefordesktop"
 APP_BIN = "/Applications/Claude.app/Contents/MacOS/Claude"
 NO_APP = os.environ.get("CLAUDE_SWITCH_NO_APP") == "1"  # tests: never quit or open the real app
 HOSTS = ("claude.ai", ".claude.ai")
+PLAN_COOKIE = "lastActiveOrg"  # the claude.ai cookie that picks the organization (plan) at start
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 SIGNED_IN = re.compile(r"Login-state transition \(loggedOut: \w+ → false, uuid: \S+ → ([0-9a-f-]{36})\)")
+TRANSITION = re.compile(r"Login-state transition \(loggedOut: (\w+) → (\w+), uuid: (\S+) → (\S+)\)")
 CACHE_KEY = re.compile(r"cacheKey=acct:([0-9a-f-]{36})\|[^:]+:([0-9a-f-]{36})")
+PLAN_MIN_HOURS = 5  # an org counts as one of an account's plans after this many hours of use
 KEEP_BACKUPS = 10
 GUI = False
 
@@ -87,12 +92,20 @@ def dump(path, data, indent=1):
     os.replace(tmp, path)
 
 
+def now_ms():
+    return int(time.time() * 1000)
+
+
 def ago(ms):
     s = time.time() - ms / 1000
     return f"{int(s / 60)}m ago" if s < 3600 else f"{int(s / 3600)}h ago" if s < 172800 else f"{int(s / 86400)}d ago"
 
 
-# ---------- the Claude app ----------
+def majority(items):
+    return collections.Counter(items).most_common(1)[0][0] if items else None
+
+
+# ---------- the Claude app and its log ----------
 
 def app_running():
     if NO_APP:
@@ -145,16 +158,47 @@ def log_since(offset):
         return ""
 
 
-def log_org(acct, text):
-    """The org Claude used most for this account in a stretch of its log."""
-    c = collections.Counter(o for a, o in CACHE_KEY.findall(text) if a == acct)
-    return c.most_common(1)[0][0] if c else None
-
-
 def last_run_log():
     text = log_since(0)
     i = text.rfind("] Starting app")
     return text[i:] if i >= 0 else text
+
+
+def reads(text, acct):
+    """Orgs Claude fetched tokens for, for this account, in order."""
+    return [o for a, o in CACHE_KEY.findall(text) if a == acct]
+
+
+_FACTS = {}
+
+
+def log_facts():
+    """From every kept Claude log: hours each account worked in each org, and who was signed in when."""
+    if not _FACTS:
+        hours, trans, start = collections.defaultdict(set), [], None
+        for p in sorted(glob.glob(f"{LOGS}/main*.log"), key=os.path.getmtime):
+            with open(p, errors="replace") as f:
+                for line in f:
+                    if start is None and line[:2] == "20":
+                        try:
+                            start = time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S"))
+                        except ValueError:
+                            pass
+                    if "cacheKey=acct:" in line:
+                        m = CACHE_KEY.search(line)
+                        if m:
+                            hours[(m.group(1), m.group(2))].add(line[:13])
+                    elif "Login-state transition" in line:
+                        m = TRANSITION.search(line)
+                        try:
+                            t = time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S"))
+                        except ValueError:
+                            continue
+                        if m:  # (time, signed in after, signed in before)
+                            trans.append((t, m.group(4) if m.group(2) == "false" else None,
+                                          m.group(3) if m.group(1) == "false" else None))
+        _FACTS.update(hours=hours, trans=trans, start=start or time.time())
+    return _FACTS
 
 
 # ---------- sign-ins (claude.ai cookies) ----------
@@ -174,14 +218,18 @@ def signed_in(rows):
     return any(r.get("name", "").startswith("sessionKey") for r in rows)
 
 
-def write_signin(rows):
-    """Replace every claude.ai cookie with the saved set. Claude must be quit."""
+def put_cookies(rows, replace_all=False):
+    """Write saved claude.ai cookie rows (all of them, or just these names). Claude must be quit."""
     con = sqlite3.connect(COOKIES, timeout=10)
     try:
         info = con.execute("pragma table_info(cookies)").fetchall()
         cols = [c[1] for c in info]
         blank = {c[1]: (b"" if "BLOB" in c[2].upper() else "" if "TEXT" in c[2].upper() else 0) for c in info}
-        con.execute("delete from cookies where host_key in (?,?)", HOSTS)
+        if replace_all:
+            con.execute("delete from cookies where host_key in (?,?)", HOSTS)
+        else:
+            for r in rows:
+                con.execute("delete from cookies where host_key in (?,?) and name=?", HOSTS + (r["name"],))
         for r in rows:
             vals = []
             for c in cols:
@@ -202,7 +250,7 @@ def clear_signin():
     con = sqlite3.connect(COOKIES, timeout=10)
     try:
         con.execute("delete from cookies where host_key in (?,?) and (name like 'sessionKey%' "
-                    "or name in ('lastActiveOrg','routingHint'))", HOSTS)
+                    f"or name in ('{PLAN_COOKIE}','routingHint'))", HOSTS)
         con.commit()
     finally:
         con.close()
@@ -212,16 +260,28 @@ def signin_path(acct):
     return f"{STATE}/signins/{acct}.json"
 
 
-# ---------- accounts ----------
+def same_cookie(a, b):
+    """Claude encrypts with a fixed IV, so equal stored values mean equal cookie values."""
+    key = lambda rows: sorted(json.dumps([r.get("value"), r.get("encrypted_value")]) for r in rows)
+    return key(a) == key(b)
+
+
+# ---------- accounts and plans ----------
 
 def registry():
     reg = load(REGISTRY, {}) or {}
     accts = reg.setdefault("accounts", {})
+    reg.setdefault("orgs", {})
     if os.path.isdir(SESS):
         for a in os.listdir(SESS):
             if UUID.match(a):
                 accts.setdefault(a, {})
     return reg
+
+
+def private_state():
+    os.makedirs(STATE, exist_ok=True)
+    os.chmod(STATE, 0o700)  # saved sign-ins and cookie backups live here
 
 
 def save_registry(reg):
@@ -234,13 +294,46 @@ def name_of(reg, acct):
     return i.get("label") or (i.get("email") or "").split("@")[0] or acct[:8]
 
 
-def resolve(reg, q):
+def plan_label(reg, org):
+    return (reg["orgs"].get(org, {}).get("label") or org[:8]) if org else "?"
+
+
+def plan_cookie(reg, org):
+    return reg["orgs"].get(org, {}).get("cookie") if org else None
+
+
+def account_matches(reg, q):
     q = q.lower()
-    hits = [a for a, i in reg["accounts"].items()
+    return [a for a, i in reg["accounts"].items()
             if q in ((i.get("label") or "").lower(), (i.get("email") or "").lower(),
                      (i.get("email") or "").split("@")[0].lower()) or a.startswith(q)]
+
+
+def resolve(reg, q):
+    hits = account_matches(reg, q)
     if len(hits) != 1:
         fail(f"{q!r} matches {[name_of(reg, a) for a in hits] or 'no account'}; see claude-switch list")
+    return hits[0]
+
+
+def known_orgs(reg):
+    folders = {os.path.basename(d) for d in glob.glob(f"{SESS}/*/*") if UUID.match(os.path.basename(d))}
+    seen = {s.get("org") for s in (load(USAGE, {}) or {}).get("samples", []) if s.get("org")}
+    return set(reg["orgs"]) | {o for _, o in log_facts()["hours"]} | folders | seen
+
+
+def plan_matches(reg, q, among):
+    q = q.lower()
+    return [o for o in among if (reg["orgs"].get(o, {}).get("label") or "").lower() == q or o.startswith(q)]
+
+
+def resolve_plan(reg, acct, q):
+    if UUID.match(q):
+        return q
+    hits = plan_matches(reg, q, plans_of(reg, acct)) or plan_matches(reg, q, known_orgs(reg))
+    if len(hits) != 1:
+        fail(f"plan {q!r} matches {[plan_label(reg, o) for o in hits] or 'nothing'} for {name_of(reg, acct)}; "
+             "see claude-switch list")
     return hits[0]
 
 
@@ -276,85 +369,156 @@ def newest_folder(acct):
 
 
 def org_now(acct):
-    """The org the app was just using for this account (the folder its sidebar reads)."""
+    """The plan Claude is on for this account (or was on when it last quit): its latest token reads."""
+    if not acct:
+        return None
+    org = majority(reads(last_run_log(), acct)[-30:])
+    if org:
+        return org
     if os.environ.get("CLAUDE_CODE_ACCOUNT_UUID") == acct and os.environ.get("CLAUDE_CODE_ORGANIZATION_UUID"):
         return os.environ["CLAUDE_CODE_ORGANIZATION_UUID"]
-    return log_org(acct, last_run_log()) or newest_folder(acct)
+    return newest_folder(acct)
 
 
-_ALL_LOGS = []
+def plans_of(reg, acct):
+    """The orgs this account really works in, most used first."""
+    used = {o: len(h) for (a, o), h in log_facts()["hours"].items() if a == acct}
+    keep = {o for o, n in used.items() if n >= PLAN_MIN_HOURS}
+    last = reg["accounts"].get(acct, {}).get("org")
+    if last:
+        keep.add(last)
+    if not keep and newest_folder(acct):
+        keep.add(newest_folder(acct))
+    return sorted(keep, key=lambda o: -used.get(o, 0))
 
 
-def all_logs():
-    if not _ALL_LOGS:
-        for p in glob.glob(f"{LOGS}/main*.log"):
-            with open(p, errors="replace") as f:
-                _ALL_LOGS.append(f.read())
-    return "".join(_ALL_LOGS)
-
-
-def org_guess(reg, acct):
-    return reg["accounts"].get(acct, {}).get("org") or log_org(acct, all_logs()) or newest_folder(acct)
+def default_plan(reg, acct):
+    if acct == current_account():
+        return org_now(acct)
+    return (load(signin_path(acct), {}) or {}).get("org") or reg["accounts"].get(acct, {}).get("org") \
+        or (plans_of(reg, acct) or [None])[0]
 
 
 def save_current(reg, acct, org=None):
+    """Keep the sign-in Claude holds now (Claude must be quit) and remember the plan cookie."""
     rows = read_signin()
     if not signed_in(rows):
         say(f"Claude was not signed in, so no sign-in was saved for {name_of(reg, acct)}.")
         return False
+    org = org or org_now(acct)
     os.makedirs(f"{STATE}/signins", mode=0o700, exist_ok=True)
-    dump(signin_path(acct), {"account": acct, "saved_at": int(time.time() * 1000), "cookies": rows})
+    dump(signin_path(acct), {"account": acct, "org": org, "saved_at": now_ms(), "cookies": rows})
     info = reg["accounts"].setdefault(acct, {})
-    info["org"] = org or org_now(acct) or info.get("org")
+    info["org"] = org or info.get("org")
     info["email"] = info.get("email") or find_email(acct)
-    info["saved_at"] = int(time.time() * 1000)
+    info["saved_at"] = now_ms()
+    cookie = [r for r in rows if r.get("name") == PLAN_COOKIE]
+    clash = [o for o, v in reg["orgs"].items() if o != org and v.get("cookie") and same_cookie(v["cookie"], cookie)]
+    if org and cookie and not clash:  # a clash means the cookie did not follow an in-app plan change
+        reg["orgs"].setdefault(org, {}).update(cookie=cookie, seen_at=now_ms())
     save_registry(reg)
-    say(f"Saved the sign-in for {name_of(reg, acct)}.")
+    say(f"Saved the sign-in for {name_of(reg, acct)} (plan {plan_label(reg, org)}).")
     return True
 
 
-def usage(org):
-    s = [x for x in (load(USAGE, {}) or {}).get("samples", []) if x.get("org") == org and x.get("u")]
-    return max(s, key=lambda x: x["t"]) if s else None
+def compose(reg, acct, org):
+    """The account's saved cookies, set to open on the given plan when that plan's cookie is known."""
+    rows = load(signin_path(acct))["cookies"]
+    cookie = plan_cookie(reg, org)
+    if cookie:
+        rows = [r for r in rows if r.get("name") != PLAN_COOKIE] + cookie
+    return rows
 
 
-def pressure(sample):
-    """How close the last sample was to a limit, counting resets since then (0 = fresh)."""
-    if not sample:
-        return 50
-    age_h = (time.time() * 1000 - sample["t"]) / 3_600_000
-    u = sample["u"]
-    return max(u.get("sd", 0) if age_h < 168 else 0, u.get("fh", 0) if age_h < 5 else 0)
+# ---------- usage ----------
+
+_USAGE = {}
 
 
-def usage_text(sample):
-    if not sample:
+def usage_by_pair():
+    """Usage readings per (account, org). Claude stores them per org only, so each reading is
+    credited to the account that was signed in when Claude took it."""
+    if "_" not in _USAGE:
+        facts = log_facts()
+        trans = facts["trans"]
+        times = [t[0] for t in trans]
+        for s in (load(USAGE, {}) or {}).get("samples", []):
+            if not s.get("u") or not s.get("org"):
+                continue
+            i = bisect.bisect_right(times, s["t"] / 1000) - 1
+            if i >= 0:
+                who = trans[i][1]
+            elif s["t"] / 1000 < facts["start"]:
+                who = None  # older than the kept logs: no way to tell who was signed in
+            else:
+                who = trans[0][2] if trans else current_account()
+            if who:
+                _USAGE.setdefault((who, s["org"]), []).append(s)
+        _USAGE["_"] = True
+    return _USAGE
+
+
+def pressure(samples):
+    """How close the latest reading was to a limit, counting resets since (0 = fresh, 50 = unknown)."""
+    if not samples or not any(v for s in samples for v in s["u"].values()):
+        return 50  # never seen above 0%: may not be a plan with these limits
+    s = max(samples, key=lambda x: x["t"])
+    age_h = (time.time() * 1000 - s["t"]) / 3_600_000
+    return max(s["u"].get("sd", 0) if age_h < 168 else 0, s["u"].get("fh", 0) if age_h < 5 else 0)
+
+
+def usage_text(samples):
+    if not samples:
         return "usage not seen"
-    u = sample["u"]
-    parts = [f"week {u['sd']}%"] if "sd" in u else []
-    parts += [f"5h {u['fh']}%"] if "fh" in u else []
-    return f"{' · '.join(parts) or 'usage'} ({ago(sample['t'])})"
+    s = max(samples, key=lambda x: x["t"])
+    u, age_h = s["u"], (time.time() * 1000 - s["t"]) / 3_600_000
+    parts = ([f"week {u['sd']}%" if age_h < 168 else "week reset"] if "sd" in u else []) \
+        + ([f"5h {u['fh']}%"] if "fh" in u and age_h < 5 else [])  # older 5-hour readings have reset
+    zero = "" if any(v for x in samples for v in x["u"].values()) else ", never above 0"
+    return f"{' · '.join(parts) or 'usage'} ({ago(s['t'])}{zero})"
 
 
-def rows_for_menu(reg):
+def plan_rows(reg):
     cur = current_account()
-    out = []
+    cur_org = org_now(cur)
+    use = usage_by_pair()
+    plans = {}
     for a, i in reg["accounts"].items():
         saved = os.path.exists(signin_path(a))
         if a != cur and not saved and not i.get("email") and not newest_folder(a):
             continue  # an account the app saw once and never used for Code
-        smp = usage(org_guess(reg, a))
-        state = "signed in now" if a == cur else "ready" if saved else "needs one sign-in"
-        out.append({"acct": a, "name": name_of(reg, a), "email": i.get("email") or "", "state": state,
-                    "current": a == cur, "saved": saved, "usage": usage_text(smp), "pressure": pressure(smp)})
-    out.sort(key=lambda r: (not r["current"], not r["saved"], r["pressure"]))
+        ps = plans_of(reg, a)
+        if a == cur and cur_org and cur_org not in ps:
+            ps.insert(0, cur_org)
+        plans[a] = ps
+    members = collections.Counter(o for ps in plans.values() for o in ps)
+    out = []
+    for a, ps in plans.items():
+        saved = os.path.exists(signin_path(a))
+        last = (load(signin_path(a), {}) or {}).get("org") if saved else None
+        for o in ps:
+            here = a == cur and o == cur_org
+            known = bool(plan_cookie(reg, o)) or o == last
+            state = ("on it now" if here else "ready" if (saved or a == cur) and known
+                     else "pick plan once" if saved or a == cur else "needs one sign-in")
+            smp = use.get((a, o), [])
+            out.append({"acct": a, "org": o, "name": name_of(reg, a), "plan": plan_label(reg, o),
+                        "shared": members[o] > 1, "email": reg["accounts"][a].get("email") or "",
+                        "state": state, "here": here, "usage": usage_text(smp), "pressure": pressure(smp)})
+    rank = {"on it now": 0, "ready": 1, "pick plan once": 2, "needs one sign-in": 3}
+    out.sort(key=lambda r: (rank[r["state"]], r["pressure"], r["name"]))
     return out
 
 
 def default_target(rows):
-    others = [r for r in rows if not r["current"]]
-    ready = [r for r in others if r["saved"]] or others
-    return min(ready, key=lambda r: r["pressure"]) if ready else None
+    others = [r for r in rows if not r["here"]]
+    ready = [r for r in others if r["state"] in ("ready", "pick plan once")] or others
+    return min(ready, key=lambda r: (r["pressure"], r["state"] != "ready")) if ready else None
+
+
+def row_text(r):
+    plan = r["plan"] + (" shared" if r["shared"] else "")
+    return f"{r['name']} · {plan}"
 
 
 # ---------- sessions ----------
@@ -451,18 +615,13 @@ def apply_presets(acct):
     return len(new)
 
 
-def private_state():
-    os.makedirs(STATE, exist_ok=True)
-    os.chmod(STATE, 0o700)  # saved sign-ins and cookie backups live here
-
-
 def backup(acct):
     private_state()
     bk = f"{STATE}/backups/{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     os.makedirs(f"{bk}/claude-code-sessions", mode=0o700)
     if os.path.isdir(f"{SESS}/{acct}"):
         subprocess.run(["cp", "-Rcp", f"{SESS}/{acct}", f"{bk}/claude-code-sessions/"], check=True)
-    for p in (COOKIES, PRESETS):
+    for p in (COOKIES, PRESETS, REGISTRY):
         if os.path.exists(p):
             shutil.copy2(p, bk)
     old = sorted(glob.glob(f"{STATE}/backups/*"))[:-KEEP_BACKUPS]
@@ -471,20 +630,18 @@ def backup(acct):
     return bk
 
 
-def sync_into(reg, acct, org=None):
-    org = org or org_guess(reg, acct)
+def sync_into(reg, acct, org):
     folders, plan = sync_plan(acct, org)
     if not folders:
         say(f"{name_of(reg, acct)} has no sidebar folder yet; open one Code session there, then run claude-switch sync.")
-        return 0, 0
+        return
     apply_sync(acct, plan)
     added = sum(p[0] == "add" for p in plan)
     say(f"Sidebar of {name_of(reg, acct)}: {added} sessions added, {len(plan) - added} updated "
-        f"(main folder {org[:8] if org else '?'}; {per_folder(folders, plan)}).")
+        f"(plan {plan_label(reg, org)}; {per_folder(folders, plan)}).")
     n = apply_presets(acct)
     if n:
         say(f"Added {n} project preset(s).")
-    return added, len(plan) - added
 
 
 # ---------- flows ----------
@@ -534,63 +691,90 @@ def wait_for_sign_in(offset, before, timeout=900):
     return None
 
 
-def finish_after_sign_in(reg, offset, hint):
-    notify(f"Sign in to {hint} in the Claude window. Claude restarts with all sessions once you are in.")
+def landed_on(offset, acct, timeout=30):
+    """The plan Claude settled on for this account after opening."""
+    t0 = time.time()
+    while True:
+        r = reads(log_since(offset), acct)
+        if len(r) >= 8 or time.time() - t0 > timeout:
+            return majority(r[-15:])
+        time.sleep(1)
+
+
+def open_on(reg, acct, org):
+    """Claude is quit and acct has a saved sign-in: put it and the plan in place, sync, reopen, check."""
+    put_cookies(compose(reg, acct, org), replace_all=True)
+    sync_into(reg, acct, org)
+    who = f"{name_of(reg, acct)} · {plan_label(reg, org)}"
+    offset = log_size()
+    open_app()
+    if NO_APP:
+        return say(f"(test) ready on {who}")
+    result = wait_for(offset, acct, 90)
+    if result == "login":
+        return finish_after_sign_in(reg, offset, name_of(reg, acct), org, want=acct)
+    if result != "ok":
+        return notify(f"Claude reopened for {who}; check that it signed in.")
+    landed = landed_on(offset, acct)
+    if landed in (None, org):
+        return notify(f"Claude is on {who} with all sessions in the sidebar.")
+    notify(f"Claude opened {name_of(reg, acct)} on plan {plan_label(reg, landed)}. Pick {plan_label(reg, org)} "
+           "in Claude's account menu; the sessions are there and the next switch remembers it.")
+
+
+def finish_after_sign_in(reg, offset, hint, org=None, want=None):
+    on = f" (plan {plan_label(reg, org)})" if org else ""
+    notify(f"Sign in to {hint}{on} in the Claude window. Claude restarts with all sessions once you are in.")
     acct = wait_for_sign_in(offset, current_account())
     if not acct:
         fail("No sign-in within 15 minutes. Run claude-switch again when ready.")
     notify(f"Signed in as {name_of(reg, acct)}. Restarting Claude with all sessions in a moment...")
-    time.sleep(20)  # let it settle so the log shows which org it uses
-    org = log_org(acct, log_since(offset))
+    time.sleep(20)  # let it settle so the log shows which plan it opened on
+    landed = landed_on(offset, acct, timeout=20)
     quit_app()
-    save_current(reg, acct, org)
-    sync_into(reg, acct, org)
-    open_app()
-    notify(f"Claude is on {name_of(reg, acct)} with all sessions in the sidebar.")
+    save_current(reg, acct, landed)
+    open_on(reg, acct, org if org and want in (None, acct) else landed)  # another account: its own plan
 
 
-def switch(reg, target, dry):
+def switch(reg, acct, org, dry):
     cur = current_account()
     if not cur:
         fail("Claude has no account on record. Open Claude, sign in, then run this again.")
-    same, saved = target == cur, os.path.exists(signin_path(target))
-    who = name_of(reg, target)
+    cur_org = org_now(cur)
+    saved = os.path.exists(signin_path(acct))
+    who = f"{name_of(reg, acct)} · {plan_label(reg, org)}"
     if dry:
-        org = org_guess(reg, target)
-        folders, plan = sync_plan(target, org)
-        added = sum(p[0] == "add" for p in plan)
-        say(f"Now on {name_of(reg, cur)}; {'stay there' if same else 'switch to ' + who}"
-            f"{'' if same or saved else ' (no saved sign-in yet: Claude will show its sign-in page once)'}.")
-        say(f"Sidebar of {who}: main folder {org[:8] if org else 'unknown'}; add/update per folder: "
-            f"{per_folder(folders, plan) or 'none yet'}; {len(presets_to_add(target)[1])} presets to add.")
+        last = (load(signin_path(acct), {}) or {}).get("org")
+        if not saved and acct != cur:
+            how = "no saved sign-in yet: Claude shows its sign-in page once" + (
+                ", then opens on this plan" if plan_cookie(reg, org) else "")
+        elif plan_cookie(reg, org) or org == last or (acct == cur and org == cur_org):
+            how = "opens straight on this plan"
+        else:
+            how = "this plan is new to claude-switch: pick it once in Claude's account menu after the switch"
+        say(f"Now on {name_of(reg, cur)} · {plan_label(reg, cur_org)}; "
+            f"{'stay there' if (acct, org) == (cur, cur_org) else 'switch to ' + who} ({how}).")
+        folders, plan = sync_plan(acct, org)
+        say(f"Sidebar of {name_of(reg, acct)}, add/update per folder: {per_folder(folders, plan) or 'none yet'}; "
+            f"{len(presets_to_add(acct)[1])} presets to add.")
         for kind, folder, name, src, meta, _ in sorted(plan, key=lambda p: -(p[4]['lastActivityAt'] or 0))[:12]:
             say(f"  {'+' if kind == 'add' else '~'} {folder[:8]} {meta['title']}")
         say("Dry run: nothing changed.")
         return
     detach_if_inside_claude()
     quit_app()
-    bk = backup(target)
-    if os.path.exists(COOKIES) and cur:
-        save_current(reg, cur)
-    offset = log_size()
-    if same or saved:
-        if not same:
-            write_signin(load(signin_path(target))["cookies"])
-        sync_into(reg, target)
-        open_app()
-        if NO_APP:
-            return say(f"(test) {who} ready; backup {bk}")
-        result = wait_for(offset, target, 90)
-        if result == "ok":
-            return notify(f"Claude is on {who} with all sessions in the sidebar.")
-        if result == "login":
-            return finish_after_sign_in(reg, offset, who)
-        return notify(f"Claude reopened for {who}; check it signed in (backup: {bk}).")
+    backup(acct)
+    save_current(reg, cur)
+    if os.path.exists(signin_path(acct)):
+        return open_on(reg, acct, org)
     clear_signin()
+    if plan_cookie(reg, org):
+        put_cookies(plan_cookie(reg, org))
+    offset = log_size()
     open_app()
     if NO_APP:
-        return say(f"(test) sign-in page for {who}; backup {bk}")
-    finish_after_sign_in(reg, offset, who)
+        return say(f"(test) sign-in page for {who}")
+    finish_after_sign_in(reg, offset, name_of(reg, acct), org, want=acct)
 
 
 def add(reg, dry):
@@ -602,50 +786,64 @@ def add(reg, dry):
     backup(cur or "none")
     if cur:
         save_current(reg, cur)
-    offset = log_size()
     clear_signin()
+    offset = log_size()
     open_app()
     if not NO_APP:
         finish_after_sign_in(reg, offset, "the other account")
 
 
 def show_list(reg):
-    for r in rows_for_menu(reg):
-        say(f"{'*' if r['current'] else ' '} {r['name']:<10} {r['email']:<24} {r['acct'][:8]}  "
+    for r in plan_rows(reg):
+        say(f"{'*' if r['here'] else ' '} {r['name']:<9} {r['plan']:<9} {'shared' if r['shared'] else '':<6}  "
             f"{r['state']:<17} {r['usage']}")
 
 
 def menu(reg):
     """For the Claude Switch app: default key, then key<TAB>label lines."""
-    rows = rows_for_menu(reg)
+    rows = plan_rows(reg)
     d = default_target(rows)
-    cur = next((r for r in rows if r["current"]), None)
-    lines = [(r["acct"], f"{r['name']}{'  ' + r['email'] if r['email'] else ''}  ·  {r['usage']}"
-              + ("" if r["saved"] else "  ·  sign in once")) for r in rows if not r["current"]]
-    lines.append(("sync", f"Stay on {cur['name'] if cur else 'this account'}, refresh the sidebar"))
+    here = next((r for r in rows if r["here"]), None)
+    lines = [(f"{r['acct']}:{r['org']}", f"{row_text(r)}  ·  {r['usage']}"
+              + {"pick plan once": "  ·  pick plan once", "needs one sign-in": "  ·  sign in once"}.get(r["state"], ""))
+             for r in rows if not r["here"]]
+    lines.append(("sync", f"Stay on {row_text(here) if here else 'this account'}, refresh the sidebar"))
     lines.append(("add", "Sign in another account..."))
-    print(d["acct"] if d else "sync")
+    print(f"{d['acct']}:{d['org']}" if d else "sync")
     for k, label in lines:
         print(f"{k}\t{label}")
 
 
 def pick(reg):
-    rows = rows_for_menu(reg)
+    rows = plan_rows(reg)
     d = default_target(rows)
-    others = [r for r in rows if not r["current"]]
+    others = [r for r in rows if not r["here"]]
     show_list(reg)
     say("")
     for n, r in enumerate(others, 1):
-        say(f"  {n}) {r['name']}  {r['usage']}{'' if r['saved'] else '  (sign in once)'}")
+        say(f"  {n}) {row_text(r)}  {r['usage']}"
+            + {"pick plan once": "  (pick plan once)", "needs one sign-in": "  (sign in once)"}.get(r["state"], ""))
     say("  s) stay here, refresh the sidebar\n  a) sign in another account")
-    ans = input(f"Switch to [Enter = {d['name'] if d else 's'}]: ").strip().lower()
+    ans = input(f"Switch to [Enter = {row_text(d) if d else 's'}]: ").strip().lower()
     if not ans:
-        return d["acct"] if d else "sync"
+        return [f"{d['acct']}:{d['org']}"] if d else ["sync"]
     if ans in ("s", "a"):
-        return {"s": "sync", "a": "add"}[ans]
+        return [{"s": "sync", "a": "add"}[ans]]
     if ans.isdigit() and 1 <= int(ans) <= len(others):
-        return others[int(ans) - 1]["acct"]
-    return resolve(reg, ans)
+        return [f"{others[int(ans) - 1]['acct']}:{others[int(ans) - 1]['org']}"]
+    return ans.split()
+
+
+def label(reg, what, name):
+    accts = account_matches(reg, what)
+    if len(accts) == 1:
+        reg["accounts"][accts[0]]["label"] = name
+    else:
+        orgs = plan_matches(reg, what, known_orgs(reg))
+        if len(orgs) != 1:
+            fail(f"{what!r} matches no single account or plan; see claude-switch list")
+        reg["orgs"].setdefault(orgs[0], {})["label"] = name
+    save_registry(reg)
 
 
 def main():
@@ -653,34 +851,43 @@ def main():
     ap = argparse.ArgumentParser(prog="claude-switch", description=__doc__.split("\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog="\n".join(__doc__.split("\n")[5:]))
-    ap.add_argument("what", nargs="*", help="account | sync | add | list | label ACCOUNT NAME | menu")
+    ap.add_argument("what", nargs="*", help="account [plan] | sync | add | list | label NAME-OR-ID NEW-NAME | menu")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--gui", action="store_true")
     a = ap.parse_args()
     GUI = a.gui
     reg = registry()
-    cmd = a.what[0] if a.what else None
+    what = a.what
+    cmd = what[0] if what else None
     if cmd == "list":
         return show_list(reg)
     if cmd == "menu":
         return menu(reg)
     if cmd == "label":
-        if len(a.what) != 3:
-            fail("usage: claude-switch label ACCOUNT NAME")
-        reg["accounts"][resolve(reg, a.what[1])]["label"] = a.what[2]
-        save_registry(reg)
+        if len(what) != 3:
+            fail("usage: claude-switch label ACCOUNT-OR-PLAN NAME")
+        label(reg, what[1], what[2])
         return show_list(reg)
     if cmd is None:
         if not sys.stdin.isatty():
             fail("name an account, or run this in a terminal to pick one")
-        cmd = pick(reg)
+        what = pick(reg)
+        cmd = what[0]
     if cmd == "add":
         return add(reg, a.dry_run)
-    target = current_account() if cmd == "sync" else cmd if UUID.match(cmd) else resolve(reg, cmd)
-    if not target:
-        fail("Claude has no account on record. Open Claude and sign in first.")
-    switch(reg, target, a.dry_run)
+    if cmd == "sync":
+        acct = current_account()
+        if not acct:
+            fail("Claude has no account on record. Open Claude and sign in first.")
+        return switch(reg, acct, org_now(acct), a.dry_run)
+    acct_q, plan_q = (cmd.split(":", 1) + [None])[:2] if ":" in cmd else (cmd, what[1] if len(what) > 1 else None)
+    acct = acct_q if UUID.match(acct_q) else resolve(reg, acct_q)
+    org = resolve_plan(reg, acct, plan_q) if plan_q else default_plan(reg, acct)
+    switch(reg, acct, org, a.dry_run)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BrokenPipeError:  # output cut short, e.g. piped into head
+        os._exit(0)
