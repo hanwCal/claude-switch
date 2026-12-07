@@ -47,6 +47,7 @@ UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 SIGNED_IN = re.compile(r"Login-state transition \(loggedOut: \w+ → false, uuid: \S+ → ([0-9a-f-]{36})\)")
 TRANSITION = re.compile(r"Login-state transition \(loggedOut: (\w+) → (\w+), uuid: (\S+) → (\S+)\)")
 CACHE_KEY = re.compile(r"cacheKey=acct:([0-9a-f-]{36})\|[^:]+:([0-9a-f-]{36})")
+OWN_ORG = re.compile(r"^\S+@\S+'s Organization$", re.I)  # the name Claude gives a personal plan's organization
 PLAN_MIN_HOURS = 5  # an org counts as one of an account's plans after this many hours of use
 KEEP_BACKUPS = 10
 GUI = False
@@ -293,32 +294,34 @@ def save_registry(reg):
     dump(REGISTRY, reg)
 
 
-_CLI = {}
-
-
-def cli_logins():
-    """What the Claude Code CLI recorded at each of its sign-ins on this Mac (~/.claude.json and
-    its backups): account id -> email, org id -> org name, type and the account that signed in."""
-    if not _CLI:
-        files = [f for pat in CLI_CONFIGS for f in glob.glob(pat)]
-        accts, orgs = {}, {}
-        for f in sorted(files, key=lambda f: -os.path.getmtime(f)):  # newest record wins
-            o = (load(f, {}) or {}).get("oauthAccount") or {}
-            a, org = o.get("accountUuid"), o.get("organizationUuid")
-            if a and o.get("emailAddress"):
-                accts.setdefault(a, o["emailAddress"].lower())
-            if org:
-                orgs.setdefault(org, {"name": o.get("organizationName") or "", "acct": a})
-        _CLI.update(accts=accts, orgs=orgs)
-    return _CLI
+def learn(reg):
+    """Remember who each account is, from records that name the account and its email together:
+    the Claude Code CLI's sign-ins (~/.claude.json and its backups, which it rotates away) and,
+    inside a Code session, the session's own account. True if something new was learned."""
+    before = json.dumps(reg, sort_keys=True)
+    files = [f for pat in CLI_CONFIGS for f in glob.glob(pat)]
+    for f in sorted(files, key=os.path.getmtime):  # the newest record wins
+        o = (load(f, {}) or {}).get("oauthAccount") or {}
+        if o.get("accountUuid") and o.get("emailAddress"):
+            reg["accounts"].setdefault(o["accountUuid"], {})["email"] = o["emailAddress"].lower()
+        if o.get("organizationUuid") and o.get("organizationName"):
+            reg["orgs"].setdefault(o["organizationUuid"], {})["name"] = o["organizationName"]
+    acct, email = os.environ.get("CLAUDE_CODE_ACCOUNT_UUID"), os.environ.get("CLAUDE_CODE_USER_EMAIL")
+    if acct and email:
+        reg["accounts"].setdefault(acct, {})["email"] = email.lower()
+    return json.dumps(reg, sort_keys=True) != before
 
 
 def email_of(reg, acct):
-    return reg["accounts"].get(acct, {}).get("email") or cli_logins()["accts"].get(acct) or ""
+    return (reg["accounts"].get(acct, {}).get("email") or "").lower()
 
 
 def name_of(reg, acct):
-    return reg["accounts"].get(acct, {}).get("label") or email_of(reg, acct).split("@")[0] or acct[:8]
+    def base(a):
+        return reg["accounts"].get(a, {}).get("label") or email_of(reg, a).split("@")[0] or a[:8]
+    n = base(acct)
+    twin = any(a != acct and base(a).lower() == n.lower() for a in reg["accounts"])
+    return f"{n}-{acct[:4]}" if twin else n  # two accounts must never share a name
 
 
 def slug(text):
@@ -341,28 +344,30 @@ def account_plans(reg):
     return plans
 
 
-def own_org(reg, acct, ps, members):
-    """The account's personal plan: the org the CLI saw as "<email>'s Organization", else its
-    only plan no other account on this Mac uses."""
-    email = email_of(reg, acct)
-    for o in ps:
-        info = cli_logins()["orgs"].get(o)
-        if info and email and info["name"].lower() == f"{email}'s organization":
-            return o
-    solo = [o for o in ps if members[o] == 1 and o not in cli_logins()["orgs"]]
+def org_name(reg, org):
+    """Your label, else the organization's recorded name ("personal" for "<email>'s Organization")."""
+    i = reg["orgs"].get(org, {})
+    if i.get("label"):
+        return i["label"]
+    return "personal" if OWN_ORG.match(i.get("name") or "") else slug(i.get("name") or "")
+
+
+def own_org(reg, ps, members):
+    """With no record of it: the account's only unnamed plan that no other account here uses."""
+    if any(org_name(reg, o) == "personal" for o in ps):
+        return None
+    solo = [o for o in ps if members[o] == 1 and not org_name(reg, o)]
     return solo[0] if len(solo) == 1 else None
 
 
 def plan_names(reg, plans):
-    """(account, org) -> plan name: your label, else "personal", else the org name the CLI saw,
-    else the org id prefix."""
+    """(account, org) -> plan name: its label or recorded name, else "personal", else the id prefix."""
     members = collections.Counter(o for ps in plans.values() for o in ps)
     names = {}
     for a, ps in plans.items():
-        own = own_org(reg, a, ps, members)
+        own = own_org(reg, ps, members)
         for o in ps:
-            n = reg["orgs"].get(o, {}).get("label") or ("personal" if o == own else "") \
-                or slug(cli_logins()["orgs"].get(o, {}).get("name", "")) or o[:8]
+            n = org_name(reg, o) or ("personal" if o == own else o[:8])
             names[(a, o)] = n if n not in [names.get((a, x)) for x in ps] else f"{n}-{o[:4]}"
     return names, members
 
@@ -374,8 +379,7 @@ def plan_label(reg, org, acct=None):
         hit = plan_names(reg, account_plans(reg))[0].get((acct, org))
         if hit:
             return hit
-    return reg["orgs"].get(org, {}).get("label") or slug(cli_logins()["orgs"].get(org, {}).get("name", "")) \
-        or org[:8]
+    return org_name(reg, org) or org[:8]
 
 
 def pair(reg, acct, org):
@@ -432,28 +436,6 @@ def resolve_pair(reg, q):
     return hits[0] if len(hits) == 1 else None
 
 
-def find_email(acct):
-    if os.environ.get("CLAUDE_CODE_ACCOUNT_UUID") == acct and os.environ.get("CLAUDE_CODE_USER_EMAIL"):
-        return os.environ["CLAUDE_CODE_USER_EMAIL"]
-    em = re.compile(rb"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-    count = collections.Counter()
-    for root in ("Local Storage", "IndexedDB"):
-        for dp, _, fs in os.walk(f"{APP}/{root}"):
-            for f in fs:
-                p = os.path.join(dp, f)
-                try:
-                    if os.path.getsize(p) > 50_000_000:
-                        continue
-                    with open(p, "rb") as fh:
-                        b = fh.read()
-                except OSError:
-                    continue
-                for m in re.finditer(re.escape(acct.encode()), b):
-                    for e in em.findall(b[max(0, m.start() - 600):m.end() + 600]):
-                        count[e.decode().lower()] += 1
-    return count.most_common(1)[0][0] if count else None
-
-
 def newest_folder(acct):
     best = None
     for f in glob.glob(f"{SESS}/{acct}/*/local_*.json"):
@@ -505,7 +487,6 @@ def save_current(reg, acct, org=None):
     dump(signin_path(acct), {"account": acct, "org": org, "saved_at": now_ms(), "cookies": rows})
     info = reg["accounts"].setdefault(acct, {})
     info["org"] = org or info.get("org")
-    info["email"] = info.get("email") or find_email(acct)
     info["saved_at"] = now_ms()
     cookie = [r for r in rows if r.get("name") == PLAN_COOKIE]
     clash = [o for o, v in reg["orgs"].items() if o != org and v.get("cookie") and same_cookie(v["cookie"], cookie)]
@@ -949,6 +930,8 @@ def main():
     a = ap.parse_args()
     GUI = a.gui
     reg = registry()
+    if learn(reg) and not a.dry_run:
+        save_registry(reg)
     what = a.what
     cmd = what[0] if what else None
     if cmd == "list":

@@ -76,11 +76,14 @@ can share one organization while each keeps its own limit there.
 - The list shows every organization an account used for at least 5 hours in Claude's kept logs,
   one line per account and plan, named `account-plan` (for example `work-personal`, `work-team`):
   - account: your label, else the part of the email before the @, else the account id prefix.
-    Emails come from the sign-ins Claude saved here and from the Claude Code CLI's own records
-    (`~/.claude.json` and its backups).
-  - plan: your label; else `personal` for the account's own organization (the one the CLI saw as
-    "<email>'s Organization", or the only plan of that account no other account here uses);
-    else the organization name the CLI saw; else the organization id prefix.
+    Emails come only from records that name the account and its email together: the Claude Code
+    CLI's sign-ins (`~/.claude.json` and its backups) and, when run inside a Code session, that
+    session's account. They are remembered in `accounts.json`. An account with no such record
+    shows its id until you name it with `claude-switch label`.
+  - plan: your label; else `personal` for an organization recorded as "<email>'s Organization",
+    or for the account's only plan no other account here uses; else the recorded organization
+    name; else the organization id prefix.
+  - two accounts with the same name get their id prefix added.
 - Claude stores usage readings per organization only, so each reading is credited to the
   account that was signed in when Claude took it (from the sign-in events in its log).
   Readings that never went above 0% are marked, and are not picked by default.
@@ -121,9 +124,9 @@ Treat this folder like a password store.
   side, and that account then needs `claude-switch add` (or a switch to it) once more.
 - It depends on undocumented details of the app: file names, cookie names, and log lines. Run
   with `--dry-run` after an app update.
-- Status: tested on a copy of the app's data (cookie save and restore byte-identical, a second
-  sync finds nothing to do). If Claude does not accept a restored sign-in, it shows its sign-in
-  page and the run waits for you to sign in.
+- Status: switching with saved sign-ins works in the real app (December 2026). Claude can still
+  ask you to sign in again after a switch. If it does not accept a restored sign-in, it shows its
+  sign-in page and the run waits for you to sign in.
 - Quitting Claude stops sessions that are running. Copied sessions keep the connector settings
   of the organization they came from; connectors may need reconnecting.
 
